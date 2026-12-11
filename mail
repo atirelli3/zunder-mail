@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+# @zunder.name   Mail
+# @zunder.prefix mail
+# @zunder.help mail [filter] — unread inbox mail from Sealwax, Enter opens it in Sealwax
+# @zunder.help mail recent|important|accounts|search|new|otp|readall — the other views
+# @zunder.help mail new <to…> [cc:…] [bcc:…] [subject:…] [body:…] — open Sealwax's composer prefilled
+import contextlib, io, json, os, re, shlex, shutil, sqlite3, subprocess, sys, tempfile, textwrap, time, traceback
+import urllib.parse
+from email import policy
+from email.message import EmailMessage
+from email.parser import BytesParser
+from html.parser import HTMLParser
+from pathlib import Path
+
+STORE_DIR, CLOCK = Path.home() / ".local/share/sealwax", time.time
+APP_ID, APP_PATH = "io.github.pixdevsapps.Sealwax", "/io/github/pixdevsapps/Sealwax"
+MAX_ROWS, MAX_TEXT, MAX_BODY, MAX_BODY_ROWS, MAX_BLOB, MAX_ATT, MAX_BULK, MAX_QUOTE = 100, 90, 20000, 60, 64 * 2**20, 50 * 2**20, 5000, 4000
+LOG, MAX_FAILS, WIPE_AFTER = Path.home() / ".cache/zunder-trial/mail.log", 5, 30
+OTP_WINDOW, SEEN, STARRED = 900, 1, 4
+ID_RE = re.compile(r"[0-9]{1,18}")
+REQUIRED = {"accounts": ("id", "name", "address"), "folders": ("id", "account_id", "name", "role", "unread_count", "total_count"),
+            "message_fts": ("subject", "sender", "recipients", "body"),
+            "messages": ("id", "folder_id", "date", "from_name", "from_addr", "to_addrs", "cc_addrs", "reply_to", "subject", "snippet", "flags", "has_attachments", "message_id", "blob_key")}
+SELF = shlex.quote(os.path.realpath(sys.argv[0]))
+ZUNDER = shlex.quote(shutil.which("zunder") or os.path.expanduser("~/.cache/zunder-trial/zunder-0.3.6/zunder"))
+SEALWAX_BIN = shutil.which("sealwax") or "sealwax"
+SEALWAX = shlex.quote(SEALWAX_BIN)
+GLYPH = {k: chr(int(v, 16)) for k, v in dict(
+    inbox="f0687", unread="f01ee", read="f05ef", star="f04ce", clip="f03e2", error="f05d6", none="f0980", account="f0004", folder="f0256",
+    drafts="f03eb", sent="f048a", junk="f0029", trash="f01b4", archive="f003c", field="f09ee", body="f09aa", copy="f018f",
+    recent="f186f", important="f04d2", accounts="f000e", search="f0349", new="f0deb", otp="f07f5", readall="f012d",
+    open="f01ef", readhere="f09ed", reply="f045a", replyall="f045b", forward="f028d", markread="f0ab1").items()}
+CMDS = [("recent", "Recent Mail", "unread inbox messages"), ("important", "Important Mail", "starred messages"), ("accounts", "Mail Accounts", "accounts and folders"),
+        ("search", "Search Mail", "full text"), ("new", "New Message", "opens the Sealwax composer"), ("otp", "Latest Code", "copies the newest OTP code"),
+        ("readall", "Mark All as Read", "every unread inbox message")]
+ROLES = ("inbox", "drafts", "sent", "archive", "junk", "trash")
+ACTIONS = {"--open": 1, "--read": 1, "--archive": 1, "--reply": 1, "--reply-all": 1, "--forward": 1, "--save": 2, "--otp": 1, "--readall": 1}
+SEL = ("select m.id, m.folder_id, f.role, a.address as acct_addr, a.name as acct, m.date, coalesce(m.from_name, '') as from_name, coalesce(m.from_addr, '') as from_addr, "
+       "coalesce(m.to_addrs, '') as to_addrs, coalesce(m.cc_addrs, '') as cc_addrs, coalesce(m.reply_to, '') as reply_to, coalesce(m.subject, '') as subject, "
+       "coalesce(m.snippet, '') as snippet, coalesce(m.flags, 0) as flags, coalesce(m.has_attachments, 0) as has_attachments, m.message_id, lower(hex(m.blob_key)) as blob from messages m join folders f on f.id = m.folder_id join accounts a on a.id = f.account_id ")
+
+class Err(Exception): pass
+
+NEUTRAL = str.maketrans("<>&", "   ")
+def R(title, sub="", action=None, hint="", actions=(), glyph=GLYPH["inbox"]):
+    return {"title": title.translate(NEUTRAL), "subtitle": sub.translate(NEUTRAL), "glyph": glyph, "hint": hint.translate(NEUTRAL), "action": action or {"fill": "mail "}, "actions": list(actions)}
+def join(*parts): return " · ".join(p for p in parts if p)
+def text(s): return "".join(c if c.isprintable() else " " for c in s)
+def clean(s, n=MAX_TEXT): return "".join(" " if c in "<>&" else c for c in text(s))[:n].strip()
+def when(ts, fmt):
+    try: return time.strftime(fmt, time.localtime(ts))
+    except (OverflowError, OSError, ValueError): return "?"
+def age(ts, now):
+    if not isinstance(ts, (int, float)) or not 0 <= ts <= 4102444800: return "?"
+    d = now - ts
+    if d < 60: return "now"
+    if d < 3600: return f"{int(d // 60)}m"
+    if d < 86400: return f"{int(d // 3600)}h"
+    return f"{int(d // 86400)}d" if d < 7 * 86400 else when(ts, "%b %d")
+def fmt_size(n):
+    for unit in ("B", "KiB", "MiB"):
+        if n < 1024 or unit == "MiB": return f"{n} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+def addrs(s): return [tuple(([""] + e.split("\x1f"))[-2:]) for e in s.split("\x1e") if e]
+def shown(name, addr): return f"{clean(name, 40)} ({clean(addr, 60)})" if name else clean(addr, 60)
+def plain_addr(name, addr): return f"{text(name)} <{text(addr)}>" if name else text(addr)
+def log(msg):
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a") as f: f.write(f"{time.strftime('%F %T')} {msg}\n")
+    except OSError: pass
+def notify(msg):
+    log(msg)
+    try:
+        if subprocess.run(["notify-send", "-a", "mail", "--", clean(msg, 300)], timeout=5).returncode == 0: return
+    except (OSError, subprocess.TimeoutExpired): pass
+    print(msg, file=sys.stderr)
+CLIP_CMD = ["wl-copy", "--sensitive"]
+def clip(s):
+    with tempfile.TemporaryFile() as err:
+        try: r = subprocess.run(CLIP_CMD, input=s.encode(), stdout=subprocess.DEVNULL, stderr=err, timeout=5)
+        except FileNotFoundError: raise Err("wl-copy is not installed")
+        except (OSError, subprocess.SubprocessError) as e: raise Err(f"wl-copy failed: {type(e).__name__}")
+        err.seek(0)
+        if r.returncode: raise Err(f"wl-copy failed ({r.returncode}): {clean(err.read(300).decode('utf-8', 'replace'), 80)}")
+def wipe_later(code):
+    p = subprocess.Popen([sys.executable, os.path.realpath(sys.argv[0]), "--wipe", "0"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    p.stdin.write(code.encode())
+    p.stdin.close()
+def read_clip():
+    return subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=5).stdout.decode("utf-8", "replace")
+def clear_clip(): subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
+def wipe(code, sleep=time.sleep, paste=read_clip, clear=clear_clip):
+    sleep(WIPE_AFTER)
+    try:
+        if paste() != code: return False
+        clear()
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"clipboard clear failed: {type(e).__name__}")
+        return False
+    return True
+def launch(url):
+    try: p = subprocess.Popen([SEALWAX_BIN, url], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except OSError as e: raise Err(f"cannot start sealwax: {e.strerror}")
+    try: rc = p.wait(1.5)
+    except subprocess.TimeoutExpired: return
+    if rc: raise Err(f"sealwax exited {rc}: {clean(p.stderr.read().decode('utf-8', 'replace'), 80)}")
+def friendly(stderr):
+    if "ServiceUnknown" in stderr or "NameHasNoOwner" in stderr: return "Sealwax is not running"
+    return clean(stderr, 100) or "no reason given"
+def described_ok(out, action):
+    if "(true, signature 'x'" not in out: raise Err(f"Sealwax's {action} action is disabled or no longer takes a message id")
+def gdbus(*args):
+    try: r = subprocess.run(["gdbus", "call", "--session", "--timeout", "5", "--dest", APP_ID, "--object-path", APP_PATH, "--method", *args], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError: raise Err("gdbus is not installed")
+    except subprocess.TimeoutExpired: raise Err(f"{args[1]} timed out: state unknown")
+    except OSError as e: raise Err(f"gdbus failed: {e.strerror}")
+    if r.returncode: raise Err(f"{args[1]} failed: {friendly(r.stderr)}")
+    return r.stdout
+def dbus(action, mid):
+    described_ok(gdbus("org.gtk.Actions.Describe", action), action)
+    gdbus("org.gtk.Actions.Activate", action, f"[<int64 {mid}>]", "{}")
+def confirm(desc):
+    script = f"SETTITLE mail\nSETDESC {desc}\nSETPROMPT OK\nCONFIRM\nBYE\n"
+    try: lines = subprocess.run(["pinentry-gnome3"], capture_output=True, text=True, timeout=55, input=script).stdout.splitlines()
+    except FileNotFoundError: raise Err("pinentry-gnome3 is not installed")
+    except subprocess.TimeoutExpired: raise Err("the confirmation dialog timed out")
+    except OSError as e: raise Err(f"the confirmation dialog did not start: {e.strerror}")
+    results = [l for l in lines if l.startswith(("OK", "ERR"))]
+    if len(results) < 5 or any(r.startswith("ERR") for r in results[:4]): raise Err("the confirmation dialog did not start")
+    if results[4].startswith("OK"): return True
+    if any(c in results[4] for c in ("83886179", "83886194")): return False
+    raise Err(f"the confirmation dialog failed: {results[4][:80]}")
+def download_dir():
+    try: d = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired): d = ""
+    p = Path(d) if d and Path(d) != Path.home() else Path.home() / "Downloads"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+def connect():
+    db = STORE_DIR / "store.sqlite"
+    if not db.is_file(): raise Err("Sealwax has no mail store yet: open Sealwax and add an account")
+    try:
+        c = sqlite3.connect(f"file:{urllib.parse.quote(str(db))}?mode=ro", uri=True, timeout=2)
+        c.execute("pragma query_only = 1")
+        c.create_function("lower", 1, lambda v: v.lower() if isinstance(v, str) else v, deterministic=True)
+        c.row_factory = sqlite3.Row
+        for table, cols in REQUIRED.items():
+            have = {r[1] for r in c.execute(f"pragma table_info({table})")}
+            missing = [x for x in cols if x not in have]
+            if missing: raise Err(f"the Sealwax store changed ({table}.{missing[0]} is missing): the mail plugin needs an update")
+    except sqlite3.Error as e: raise Err(f"cannot read the Sealwax store: {e}")
+    return c
+def find(conn, where, params=(), terms=(), limit=MAX_ROWS):
+    params = list(params)
+    for t in terms:
+        where += " and instr(lower(coalesce(m.from_name, '') || ' ' || coalesce(m.from_addr, '') || ' ' || coalesce(m.subject, '') || ' ' || coalesce(m.snippet, '')), ?) > 0"
+        params.append(t.lower())
+    return conn.execute(f"{SEL} where {where} order by m.date desc, m.id desc limit ?", (*params, limit)).fetchall()
+def one(conn, arg):
+    if not ID_RE.fullmatch(arg): raise Err(f"{clean(arg, 20)!r} is not a message id")
+    rows = find(conn, "m.id = ?", [int(arg)], limit=1)
+    if not rows: raise Err("no such message")
+    return rows[0]
+
+def blob_path(h):
+    if not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h): return None
+    p = STORE_DIR / "blobs" / h[:2] / h[2:4] / h
+    return p if p.is_file() else None
+class Strip(HTMLParser):
+    BLOCK = {"p", "br", "div", "li", "tr", "td", "th", "table", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"}
+    def __init__(self): super().__init__(convert_charrefs=True); self.out, self.skip = [], 0
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "title"): self.skip += 1
+        elif tag in self.BLOCK: self.out.append("\n")
+    def handle_startendtag(self, tag, attrs):
+        if tag in self.BLOCK: self.out.append("\n")
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "title"): self.skip = max(0, self.skip - 1)
+        elif tag in self.BLOCK: self.out.append("\n")
+    def handle_data(self, data):
+        if not self.skip: self.out.append(data)
+def strip_html(s):
+    p = Strip()
+    p.feed(s)
+    p.close()
+    return "".join(p.out)
+def load(m, limit=MAX_BLOB):
+    if not m["blob"]: return None, "not downloaded yet: open the message in Sealwax"
+    p = blob_path(m["blob"])
+    if p is None: return None, "file not found in the Sealwax store (pruned, or the store layout changed)"
+    try:
+        if p.stat().st_size > limit: return None, "too large to show here"
+        return BytesParser(policy=policy.default).parsebytes(p.read_bytes()), ""
+    except (OSError, ValueError, RecursionError, MemoryError) as e: return None, f"unreadable ({type(e).__name__})"
+def body_of(m, limit=MAX_BLOB):
+    msg, why = load(m, limit)
+    if msg is None: return m["snippet"], why
+    try:
+        part = msg.get_body(preferencelist=("plain", "html"))
+        body = part.get_content() if part is not None else None
+    except (LookupError, ValueError, UnicodeError): body, part = None, None
+    if body is None: return m["snippet"], "has no readable text part"
+    return (strip_html(body[:MAX_BODY * 5]) if part.get_content_type() == "text/html" else body)[:MAX_BODY], ""
+def attachments_of(m):
+    msg, why = load(m)
+    if msg is None: return None, why
+    out = []
+    for p in msg.walk():
+        if p.is_multipart() or not (p.get_filename() or p.get_content_disposition() == "attachment"): continue
+        out.append({"name": safe_name(p.get_filename() or "attachment"), "type": p.get_content_type(), "data": p.get_payload(decode=True) or b""})
+    return out, ""
+def safe_name(n):
+    n = re.sub(r"[^\w.\- ()+@,]", "_", os.path.basename(text(n).replace("\\", "/"))).strip(". ") or "attachment"
+    stem, ext = os.path.splitext(n)
+    ext = ext.encode()[:20].decode("utf-8", "ignore")
+    return stem.encode()[:200 - len(ext.encode())].decode("utf-8", "ignore") + ext
+def save_attachment(m, idx):
+    items, why = attachments_of(m)
+    if items is None: raise Err(f"message {why}")
+    if idx >= len(items): raise Err("no such attachment")
+    item = items[idx]
+    if not item["data"]: raise Err("the attachment is empty or could not be decoded")
+    if len(item["data"]) > MAX_ATT: raise Err("attachment too large")
+    dest = download_dir()
+    stem, ext = os.path.splitext(item["name"])
+    for n in range(1000):
+        path = dest / (item["name"] if n == 0 else f"{stem} ({n}){ext}")
+        try: fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError: continue
+        try:
+            with os.fdopen(fd, "wb") as f: f.write(item["data"])
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+    raise Err("too many files with that name")
+
+KEYWORD = re.compile(r"(?i)\b(code|otp|pin|passcode|verification|verify|codice|token|password)\b")
+CODE = re.compile(r"(?<!\d)(\d{3}[- ]\d{3}|\d{4,8})(?!\d)")
+def find_otp(s):
+    keys, best = [k.span() for k in KEYWORD.finditer(s)], None
+    for c in CODE.finditer(s):
+        gap = min((max(a - c.end(), c.start() - b, 0) for a, b in keys), default=99)
+        digits = re.sub(r"\D", "", c.group(1))
+        if gap > 40 or (len(digits) == 4 and 1900 <= int(digits) <= 2100 and gap > 8): continue
+        if best is None or gap < best[0]: best = (gap, digits)
+    return best[1] if best else None
+def latest_otp(conn):
+    for m in find(conn, "f.role = 'inbox' and m.date >= ? and m.date <= ?", [CLOCK() - OTP_WINDOW, CLOCK() + 300], limit=20):
+        code = find_otp(f"{m['subject']} {m['snippet']} {body_of(m, 2**20)[0][:2000]}")
+        if code: return m, code
+    return None
+
+KW = re.compile(r"(?i)(?:^|\s)(cc|bcc|subject|body):")
+ADDR = re.compile(r"[^@\s<>,;:\"\\\x00-\x1f]+@[^@\s<>,;:\"\\\x00-\x1f]+\.[^@\s<>,;:\"\\\x00-\x1f]+")
+def parse_new(s):
+    out, parts = {"to": [], "cc": [], "bcc": [], "subject": "", "body": ""}, KW.split(s)
+    for key, val in [("to", parts[0])] + list(zip((k.lower() for k in parts[1::2]), parts[2::2])):
+        if key in ("subject", "body"): out[key] = text(val).strip()
+        else:
+            for a in [x for x in re.split(r"[\s,;]+", val) if x]:
+                if not ADDR.fullmatch(a): raise Err(f"{clean(a, 40)!r} is not an address")
+                out[key].append(a)
+    return out
+def mailto(to, cc, bcc, subject, body, reply):
+    q = [(k, v, "@,") for k, v in (("cc", ",".join(cc)), ("bcc", ",".join(bcc))) if v] + [(k, v, "") for k, v in (("subject", subject), ("body", body), ("in-reply-to", reply)) if v]
+    return "mailto:" + ",".join(urllib.parse.quote(a, safe="@+") for a in to) + ("?" + "&".join(f"{k}={urllib.parse.quote(v, safe=s)}" for k, v, s in q) if q else "")
+def clipped(m):
+    body, why = body_of(m)
+    return (body[:MAX_QUOTE] + ("\n[... truncated]" if len(body) > MAX_QUOTE else ""), why)
+def quoted(m):
+    body, why = clipped(m)
+    note = f"[preview only: the body is {why}]\n" if why else ""
+    return "\n\n" + f"{m['from_name'] or m['from_addr']} wrote:\n" + note + "\n".join("> " + l for l in body.splitlines()) + "\n"
+def msg_id(m): return m["message_id"] if m["message_id"] and re.fullmatch(r"[^\s<>]{1,998}", m["message_id"]) else None
+def reply_url(conn, m, everyone):
+    mine = {r[0].lower() for r in conn.execute("select address from accounts")}
+    sent = m["from_addr"].lower() in mine
+    to = (addrs(m["to_addrs"])[0][1] if addrs(m["to_addrs"]) else "") if sent else (addrs(m["reply_to"])[0][1] if addrs(m["reply_to"]) else m["from_addr"])
+    if not to: raise Err("this message has no recipient to reply to")
+    own = mine | {to.lower()}
+    cc = []
+    for _, a in (addrs(m["to_addrs"]) + addrs(m["cc_addrs"])) if everyone else []:
+        if a.lower() not in own and a.lower() not in {c.lower() for c in cc}: cc.append(a)
+    subject = text(m["subject"]) if re.match(r"(?i)re:", m["subject"]) else "Re: " + text(m["subject"])
+    if not ADDR.fullmatch(to): raise Err("the sender address is not valid: cannot reply")
+    return mailto([to], [a for a in cc if ADDR.fullmatch(a)], [], subject, quoted(m), msg_id(m))
+def forward_url(m):
+    body, why = clipped(m)
+    if why: raise Err(f"cannot forward: the body is {why}")
+    subject = text(m["subject"]) if re.match(r"(?i)fwd?:", m["subject"]) else "Fwd: " + text(m["subject"])
+    head = [("From", plain_addr(m["from_name"], m["from_addr"])), ("Date", when(m["date"], "%a, %d %b %Y %H:%M")), ("Subject", text(m["subject"])),
+            ("To", ", ".join(plain_addr(*a) for a in addrs(m["to_addrs"])))]
+    note = "[the attachments are not included: mailto cannot carry them]\n" if m["has_attachments"] else ""
+    text_ = note + "\n\n---------- Forwarded message ----------\n" + "\n".join(f"{k}: {v}" for k, v in head if v) + "\n\n" + body + "\n"
+    return mailto([], [], [], subject, text_, None)
+
+def me(verb, *args): return f"{SELF} {verb} {' '.join(shlex.quote(str(a)) for a in args)}".rstrip()
+def reopen_cmd(q): return f"; {ZUNDER} show {shlex.quote(('mail ' + text(q)[:200]).rstrip() + ' ')}"
+def msg_actions(m, reopen):
+    i, f = str(m["id"]), m["flags"]
+    a = [("Open in Sealwax", "open", {"run": me("--open", i)}), ("Read Here", "readhere", {"fill": f"mail read {i} "}), ("Reply", "reply", {"run": me("--reply", i)}),
+         ("Reply All", "replyall", {"run": me("--reply-all", i)}), ("Forward", "forward", {"run": me("--forward", i)})]
+    if not f & SEEN: a.append(("Mark as Read", "markread", {"run": me("--read", i) + reopen}))
+    a.append(("Move to Archive", "archive", {"run": me("--archive", i) + reopen}))
+    if m["has_attachments"]: a.append(("Attachments", "clip", {"fill": f"mail attach {i} "}))
+    for title, value in (("Copy Subject", m["subject"]), ("Copy Sender", m["from_addr"]), ("Copy Message-ID", f"<{m['message_id']}>" if m["message_id"] else "")):
+        if value and value.isprintable() and len(value) <= 4096: a.append((title, "copy", {"copy": value}))
+    return [{"title": t, "glyph": GLYPH[g], **act} for t, g, act in a]
+def message_row(m, multi, reopen):
+    glyph = GLYPH["star"] if m["flags"] & STARRED else GLYPH["read"] if m["flags"] & SEEN else GLYPH["unread"]
+    hint = join(age(m["date"], CLOCK()), clean(m["acct"], 20) if multi else "", GLYPH["clip"] if m["has_attachments"] else "")
+    return R(clean(m["from_name"] or m["from_addr"], 40), clean(m["subject"]), {"run": me("--open", str(m["id"]))}, hint, msg_actions(m, reopen), glyph)
+def safe_row(m, multi, reopen):
+    try: return message_row(m, multi, reopen)
+    except Exception as e: return R(f"unreadable message {m['id']}", type(e).__name__, glyph=GLYPH["error"])
+def listing(conn, where, params, terms, reopen, limit=MAX_ROWS, label=""):
+    multi = conn.execute("select count(*) from accounts").fetchone()[0] > 1
+    found = find(conn, where, params, terms, limit)
+    rows = [safe_row(m, multi, reopen) for m in found]
+    if limit == MAX_ROWS and len(found) == limit: rows.append(R(f"Showing the newest {limit}", "keep typing to filter", glyph=GLYPH["none"]))
+    return rows or [R(f'No mail matches "{clean(" ".join(terms) or label, 40)}"' if terms or label else "No messages here", "", glyph=GLYPH["none"])]
+def err(msg): return [R(msg, "", glyph=GLYPH["error"])]
+def commands(prefix): return [R(t, s, {"fill": f"mail {k} "}, k, glyph=GLYPH[k]) for k, t, s in CMDS if k.startswith(prefix)]
+def unread_total(conn): return conn.execute("select count(*) from messages m join folders f on f.id = m.folder_id where f.role = 'inbox' and m.flags & 1 = 0").fetchone()[0]
+def newest(conn): return conn.execute("select max(m.date) from messages m join folders f on f.id = m.folder_id where f.role = 'inbox'").fetchone()[0]
+
+def v_bare(conn, w, reopen):
+    n = unread_total(conn)
+    last = newest(conn)
+    rows = [R("Inbox", f"{n} unread", {"fill": "mail recent "}, f"newest {age(last, CLOCK())}" if last else "", glyph=GLYPH["inbox"])]
+    if n: rows += listing(conn, "f.role = 'inbox' and m.flags & 1 = 0", [], [], reopen, 5)
+    return rows + commands("")
+def v_recent(conn, w, reopen):
+    every = w[:1] == ["all"]
+    return listing(conn, "f.role = 'inbox'" + ("" if every else " and m.flags & 1 = 0"), [], w[1:] if every else w, reopen)
+def v_important(conn, w, reopen): return listing(conn, "f.role not in ('all', 'trash', 'junk') and m.flags & 4 = 4", [], w, reopen)
+def v_accounts(conn, w, reopen):
+    if not w:
+        q = "select a.id, a.name, a.address, coalesce(sum(case when f.role = 'inbox' then f.unread_count end), 0) as n from accounts a left join folders f on f.account_id = a.id group by a.id order by a.id"
+        return [R(clean(r["name"] or r["address"]), clean(r["address"]), {"fill": f"mail accounts {r['id']} "}, f"{r['n']} unread" if r["n"] else "", glyph=GLYPH["account"]) for r in conn.execute(q)] or err("No accounts: open Sealwax and add one")
+    if not ID_RE.fullmatch(w[0]) or not conn.execute("select 1 from accounts where id = ?", (int(w[0]),)).fetchone(): return err("No such account")
+    fol = sorted(conn.execute("select id, name, role, unread_count, total_count from folders where account_id = ? and role != 'all'", (int(w[0]),)).fetchall(),
+                 key=lambda f: (ROLES.index(f["role"]) if f["role"] in ROLES else 99, f["name"].lower()))
+    return [R("Inbox" if f["role"] == "inbox" else clean(re.sub(r"^\[[^\]]+\]/", "", f["name"])), f"{f['total_count']} messages" if f["total_count"] else "",
+              {"fill": f"mail folder {f['id']} "}, f"{f['unread_count']} unread" if f["unread_count"] else "", glyph=GLYPH.get(f["role"], GLYPH["folder"])) for f in fol] or err("No folders")
+def v_folder(conn, w, reopen):
+    if not w or not ID_RE.fullmatch(w[0]): return err("folder: usage mail folder <id> [filter]")
+    if not conn.execute("select 1 from folders where id = ?", (int(w[0]),)).fetchone(): return err("No such folder")
+    return listing(conn, "m.folder_id = ?", [int(w[0])], w[1:], reopen)
+def v_search(conn, w, reopen):
+    if not w: return [R("Type words to search", "subject, sender, recipients and body", glyph=GLYPH["search"])]
+    expr = " ".join('"' + t.replace('"', '""') + '"' for t in w)
+    return listing(conn, "f.role != 'all' and m.id in (select rowid from message_fts where message_fts match ?)", [expr], [], reopen, label=" ".join(w))
+def v_read(conn, w, reopen):
+    try: m = one(conn, w[0] if w else "")
+    except Err as e: return err("No such message" if str(e) == "no such message" else str(e))
+    acts, op = msg_actions(m, reopen), {"run": me("--open", str(m["id"]))}
+    field = lambda k, v: R(k, clean(v), op, "", acts, GLYPH["field"])
+    rows = [field("From", shown(m["from_name"], m["from_addr"])), field("To", ", ".join(shown(*a) for a in addrs(m["to_addrs"]))),
+            field("Date", when(m["date"], "%a %d %b %Y %H:%M")), field("Subject", m["subject"])]
+    if m["cc_addrs"]: rows.append(field("Cc", ", ".join(shown(*a) for a in addrs(m["cc_addrs"]))))
+    body, why = body_of(m)
+    lines = [seg for ln in body.splitlines() if ln.strip() for seg in textwrap.wrap(ln.rstrip(), 78) or [ln.strip()]]
+    rows += [R(clean(ln, 120), "", {"fill": f"mail read {m['id']} "}, "", glyph=GLYPH["body"]) for ln in lines[:MAX_BODY_ROWS]]
+    if len(lines) > MAX_BODY_ROWS: rows.append(R(f"{len(lines) - MAX_BODY_ROWS} more lines", "Enter opens it in Sealwax", op, "", acts, GLYPH["none"]))
+    if not lines and not why: rows.append(R("(empty body)", "", op, "", acts, GLYPH["none"]))
+    if why: rows.insert(4, R(f"Body {why}", "showing the preview text", op, "", acts, GLYPH["none"]))
+    return rows
+def v_attach(conn, w, reopen):
+    try: m = one(conn, w[0] if w else "")
+    except Err as e: return err("No such message" if str(e) == "no such message" else str(e))
+    items, why = attachments_of(m)
+    if items is None: return err(f"Attachments {why}")
+    return [R(i["name"], clean(i["type"], 60), {"run": me("--save", str(m["id"]), str(n))}, fmt_size(len(i["data"])), glyph=GLYPH["clip"]) for n, i in enumerate(items)] or err("No attachments")
+FAILED = " || notify-send -a mail 'mail: sealwax failed to start'"
+def v_new(conn, w, reopen):
+    if not w: return [R("New Message", "opens the Sealwax composer", {"run": f"{SEALWAX} --compose{FAILED}"}, glyph=GLYPH["new"])]
+    try: n = parse_new(" ".join(w))
+    except Err as e: return err(f"new: {e}")
+    url = mailto(n["to"], n["cc"], n["bcc"], n["subject"], n["body"], None)
+    sub = join(clean(f"cc {', '.join(n['cc'])}") if n["cc"] else "", clean(f"bcc {', '.join(n['bcc'])}") if n["bcc"] else "", clean(n["subject"], 50), "Enter opens Sealwax")
+    return [R(clean("Compose to " + ", ".join(n["to"])) if n["to"] else "Compose message", sub, {"run": f"{SEALWAX} {shlex.quote(url)}{FAILED}"}, glyph=GLYPH["new"])]
+def v_otp(conn, w, reopen):
+    hit = latest_otp(conn)
+    if not hit: return [R(f"No code in the last {OTP_WINDOW // 60} minutes", "", glyph=GLYPH["none"])]
+    m, _ = hit
+    return [R("Copy latest code", join(clean(m["from_name"] or m["from_addr"], 30), "" if find_otp(m["subject"]) else clean(m["subject"], 40), age(m["date"], CLOCK())), {"run": me("--otp", str(m["id"]))}, glyph=GLYPH["otp"])]
+def unread_ids(conn): return [r[0] for r in conn.execute("select m.id from messages m join folders f on f.id = m.folder_id where f.role = 'inbox' and m.flags & 1 = 0 order by m.id limit ?", (MAX_BULK,))]
+def v_readall(conn, w, reopen):
+    n = unread_total(conn)
+    if not n: return [R("No unread mail", "", glyph=GLYPH["none"])]
+    return [R(f"Mark {n} unread message{'' if n == 1 else 's'} as read", "asks first", {"run": me("--readall", "0")}, glyph=GLYPH["readall"])]
+VIEWS = {"recent": v_recent, "important": v_important, "accounts": v_accounts, "folder": v_folder, "search": v_search, "read": v_read, "attach": v_attach,
+         "new": v_new, "otp": v_otp, "readall": v_readall}
+def views(q, conn):
+    w, reopen = q.split(), reopen_cmd(q.strip())
+    cmd = w[0].lower() if w else ""
+    if cmd in VIEWS: return VIEWS[cmd](conn, w[1:], reopen)
+    if not w: return v_bare(conn, w, reopen)
+    return (commands(cmd) if len(w) == 1 else []) + listing(conn, "f.role = 'inbox' and m.flags & 1 = 0", [], w, reopen)
+def show(q):
+    try:
+        with contextlib.closing(connect()) as conn: rows = views(q, conn)
+    except Err as e: rows = [R(f"mail: {clean(str(e), 200)}", "Enter goes back", glyph=GLYPH["error"])]
+    except Exception as e:
+        log(traceback.format_exc())
+        rows = [R(f"mail: {type(e).__name__}: {clean(str(e), 200)}", "unexpected, see ~/.cache/zunder-trial/mail.log", glyph=GLYPH["error"])]
+    for r in rows: print(json.dumps(r))
+
+def settle(ok, tries=4, delay=0.25):
+    for _ in range(tries):
+        if ok(): return True
+        time.sleep(delay)
+    return bool(ok())
+def do(verb, args, conn):
+    if verb == "--otp":
+        hit = latest_otp(conn)
+        if not hit: return notify(f"mail: no code in the last {OTP_WINDOW // 60} minutes")
+        if hit[0]["id"] != int(args[0]): raise Err("the newest code changed: open mail otp again")
+        clip(hit[1])
+        wipe_later(hit[1])
+        return notify(f"Copied the code from {clean(hit[0]['from_name'] or hit[0]['from_addr'], 40)}; the clipboard clears in {WIPE_AFTER} s")
+    if verb == "--readall":
+        before = unread_total(conn)
+        if not before: return notify("mail: no unread mail")
+        ids = unread_ids(conn)
+        if not confirm(f"Mark {before} unread message{'' if before == 1 else 's'} as read in Sealwax?"): return notify("mail: cancelled, nothing was marked")
+        bad = run = 0
+        first = ""
+        for i in ids:
+            try: dbus("mark-message-read", i); run = 0
+            except Err as e:
+                bad, run, first = bad + 1, run + 1, first or str(e)
+                if run >= MAX_FAILS: break
+        settle(lambda: unread_total(conn) <= before - (len(ids) - bad))
+        msg = f"Marked {before - unread_total(conn)} of {before} as read" + (f", {bad} failed: {first}" if bad else "")
+        return notify(msg + (f"; {before - len(ids)} more, run it again" if before > len(ids) else ""))
+    m = one(conn, args[0])
+    if verb == "--open": return dbus("open-message", m["id"])
+    if verb == "--read":
+        dbus("mark-message-read", m["id"])
+        return notify("Marked as read" if settle(lambda: one(conn, args[0])["flags"] & SEEN) else "mail: sent, but Sealwax did not mark it as read")
+    if verb == "--archive":
+        dbus("archive-message", m["id"])
+        return notify("Archived" if settle(lambda: one(conn, args[0])["folder_id"] != m["folder_id"]) else "mail: sent, but Sealwax did not archive it")
+    if verb == "--reply": return launch(reply_url(conn, m, False))
+    if verb == "--reply-all": return launch(reply_url(conn, m, True))
+    if verb == "--forward": return launch(forward_url(m))
+    path = save_attachment(m, int(args[1]))
+    notify(f"Saved {path.name} to {path.parent}")
+def act(verb, args):
+    try:
+        if verb not in ACTIONS or len(args) != ACTIONS[verb] or not all(ID_RE.fullmatch(a) for a in args): raise Err("invalid request")
+        with contextlib.closing(connect()) as conn: do(verb, args, conn)
+        return True
+    except Err as e: notify(f"mail: {e}")
+    except Exception as e:
+        log(traceback.format_exc())
+        notify(f"mail: {type(e).__name__}: {e}")
+    return False
+def main(a):
+    if a[:1] == ["--wipe"] and len(a) == 2 and not sys.stdin.isatty(): sys.exit(0 if wipe(sys.stdin.read().strip()) else 1)
+    if len(a) > 1 and a[0] in ACTIONS: sys.exit(0 if act(a[0], a[1:]) else 1)
+    show(a[0] if a else "")
+
+def selftest():
+    g = globals()
+    real_clip = clip
+    NOW = 1_800_000_000
+    root = Path(tempfile.mkdtemp())
+    calls = {"dbus": [], "launch": [], "clip": [], "notify": [], "confirm": [], "wipe": []}
+    answers = {"confirm": True, "fail": set(), "silent": False}
+    def fake_dbus(action, mid):
+        if mid in answers["fail"]: raise Err(f"{action} failed")
+        calls["dbus"].append((action, mid))
+        if not answers["silent"]:
+            if action == "mark-message-read": write("update messages set flags = flags | 1 where id = ?", (mid,))
+            if action == "archive-message": write("update messages set folder_id = 16 where id = ?", (mid,))
+    def write(sql, args=()):
+        nonlocal conn
+        conn.close()
+        with contextlib.closing(sqlite3.connect(store / "store.sqlite")) as w, w: w.execute(sql, args)
+        conn = connect()
+    def reset():
+        write("update messages set flags = 0 where id in (1, 2, 5, 9, 10)")
+        write("update messages set folder_id = 11 where id = 2")
+    g.update(STORE_DIR=root / "sealwax", CLOCK=lambda: NOW, dbus=fake_dbus, launch=lambda url: calls["launch"].append(url),
+             clip=lambda s: calls["clip"].append(s), wipe_later=lambda c: calls["wipe"].append(c), notify=lambda m: calls["notify"].append(m),
+             confirm=lambda d: calls["confirm"].append(d) or answers["confirm"], download_dir=lambda: root / "dl")
+    (root / "dl").mkdir()
+    store = root / "sealwax"
+    (store / "blobs").mkdir(parents=True)
+    SCHEMA = """
+    create table store_version(version integer not null);
+    create table accounts(id integer primary key, name text not null, address text not null, key text, detached integer not null default 0);
+    create table folders(id integer primary key, account_id integer not null, name text not null, name_raw text not null, role text not null default 'other', unread_count integer not null default 0, total_count integer not null default 0);
+    create table messages(id integer primary key, folder_id integer not null, uid integer not null, thread_id integer not null default 0, message_id text, in_reply_to text not null default '', date integer not null, from_name text, from_addr text not null, to_addrs text not null default '', cc_addrs text not null default '', reply_to text not null default '', subject text, snippet text, flags integer not null, has_attachments integer not null, blob_key blob);
+    create virtual table message_fts using fts5(subject, sender, recipients, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
+    """
+    def blob(msg):
+        raw = msg.as_bytes()
+        key = bytes.fromhex(f"{abs(hash(raw)) % 2**64:016x}" * 4)
+        d = store / "blobs" / key.hex()[:2] / key.hex()[2:4]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / key.hex()).write_bytes(raw)
+        return key
+    def plain(body):
+        m = EmailMessage(); m.set_content(body); return m
+    withatt = plain("Hi Ada\nSee attached invoice")
+    withatt.add_attachment(b"echo hi", maintype="application", subtype="octet-stream", filename="../../evil.sh")
+    withatt.add_attachment(b"%PDF-1", maintype="application", subtype="pdf", filename="report.pdf")
+    html = EmailMessage(); html.set_content("<html><style>p{}</style><script>alert(1)</script><p>Hello <b>world</b></p></html>", subtype="html")
+    US, RS = "\x1f", "\x1e"
+    def build(path, drop=None):
+        c = sqlite3.connect(path)
+        c.executescript(SCHEMA.replace("flags integer not null, ", "") if drop == "flags" else SCHEMA)
+        c.execute("insert into store_version values (352)")
+        c.executemany("insert into accounts(id,name,address,key) values (?,?,?,?)", [(1, "Ada", "ada@home.test", "k1"), (2, "Ada Work", "ada@work.test", "k2"), (3, "Empty", "e@empty.test", "k3")])
+        c.executemany("insert into folders(id,account_id,name,name_raw,role,unread_count,total_count) values (?,?,?,?,?,?,?)", [
+            (11, 1, "INBOX", "INBOX", "inbox", 4, 6), (12, 1, "Sent", "Sent", "sent", 0, 1), (13, 1, "[Gmail]/All", "[Gmail]/All", "all", 99, 0),
+            (14, 1, "Junk", "Junk", "junk", 1, 1), (15, 1, "Projects", "Projects", "other", 1, 1), (16, 1, "Archive", "Archive", "archive", 0, 0), (21, 2, "INBOX", "INBOX", "inbox", 1, 1)])
+        D = 86400
+        rows = [  # id, folder, age, from_name, from_addr, to, cc, reply_to, subject, snippet, flags, att, message_id, blob
+            (1, 11, 300, "Bob", "bob@x.test", US + "ada@home.test", "", "", "Invoice 42", "Please find invoice", 0, 1, "m1@x.test", blob(withatt)),
+            (2, 11, 7200, "Carol", "carol@y.test", US + "ada@home.test" + RS + "Dan" + US + "dan@z.test", "Ada" + US + "ada@home.test" + RS + "Eve" + US + "eve@z.test", "Carol R" + US + "carol.reply@y.test", "Re: Lunch", "Lunch at noon?", 0, 0, "m2@x.test", blob(plain("Lunch at noon?\nBring pizza"))),
+            (3, 11, 3 * D, "", "news@shop.test", "", "", "", "50% off sale", "sale", 1, 0, "m3@x.test", blob(html)),
+            (4, 11, 10 * D, "Starry", "star@q.test", "", "", "", "Starred thing", "snippet only", 5, 0, "m4@x.test", None),
+            (5, 11, 100, "Bank", "bank@bank.test", "", "", "", "Your verification code", "Your verification code is 482913. Do not share.", 0, 0, "m5@x.test", None),
+            (6, 12, 50, "Ada", "ada@home.test", US + "zed@w.test", "", "", "Sent one", "sent", 1, 0, "m6@x.test", None),
+            (7, 14, 60, "Spam", "spam@s.test", "", "", "", "Junk unread", "junk", 0, 0, "m7@x.test", None),
+            (8, 15, 70, "Pm", "pm@p.test", "", "", "", "Project plan", "plan", 0, 0, "m8@x.test", None),
+            (9, 21, 400, "Zed", "zed@w.test", "", "", "", "Work item", "do it", 0, 0, "m9@x.test", None),
+            (10, 11, 5000, "Evil\x1b[31m", "evil@e.test", "", "", "", "Hostile \x07<b>&x</b>", "x", 0, 0, "m10@x.test", None),
+            (11, 15, 90, "Ünï", "u@u.test", "", "", "", "Über uns", "x", 1, 0, "m11@x.test", None),
+            (12, 15, 100, None, "", "", "", "", None, None, 1, 0, None, None)]
+        cols = "id,folder_id,uid,message_id,date,from_name,from_addr,to_addrs,cc_addrs,reply_to,subject,snippet,flags,has_attachments,blob_key"
+        if drop == "flags": cols = cols.replace("flags,", "")
+        for r in rows:
+            vals = (r[0], r[1], r[0], r[12], NOW - r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[13])
+            if drop == "flags": vals = vals[:12] + vals[13:]
+            c.execute(f"insert into messages({cols}) values ({','.join('?' * len(vals))})", vals)
+        c.executemany("insert into message_fts(rowid,subject,sender,recipients,body) values (?,?,?,?,?)", [
+            (1, "Invoice 42", "bob@x.test", "ada@home.test", "invoice attached total"), (2, "Re: Lunch", "carol@y.test", "ada@home.test", "lunch at noon pizza bring"),
+            (3, "50% off sale", "news@shop.test", "", "sale hello world")])
+        c.commit(); c.close()
+    build(store / "store.sqlite")
+    rid = lambda r: int(re.search(r"--open (\d+)", r["action"]["run"]).group(1))
+    titles = lambda rows: [r["title"] for r in rows]
+    rid_of = lambda rows: [rid(r) for r in rows if "run" in r["action"] and "--open" in r["action"]["run"]]
+    conn = connect()
+    assert [t for t, in conn.execute("select name from sqlite_master where name='messages'")] == ["messages"]
+    for bad in ("delete from messages", "update messages set flags=1", "drop table messages"):
+        try: conn.execute(bad); raise SystemExit("store is writable: " + bad)
+        except sqlite3.OperationalError: pass
+
+    assert [age(NOW - s, NOW) for s in (10, 300, 7200, 3 * 86400)] == ["now", "5m", "2h", "3d"]
+    assert age(NOW - 864000, NOW) == time.strftime("%b %d", time.localtime(NOW - 864000)) and age(NOW + 5, NOW) == "now"
+    assert fmt_size(6) == "6 B" and fmt_size(2048) == "2.0 KiB" and fmt_size(5 * 2**20) == "5.0 MiB"
+    assert len(GLYPH) == len(set(GLYPH.values())) and all(len(v) == 1 for v in GLYPH.values())
+
+    n = parse_new("ada@x.test, bob@y.test cc:c@z.test subject:Hi there body:Line one")
+    assert n == {"to": ["ada@x.test", "bob@y.test"], "cc": ["c@z.test"], "bcc": [], "subject": "Hi there", "body": "Line one"}, n
+    assert parse_new("a@b.test body:x SUBJECT:y bcc:q@w.test") == {"to": ["a@b.test"], "cc": [], "bcc": ["q@w.test"], "subject": "y", "body": "x"}
+    assert parse_new("") == {"to": [], "cc": [], "bcc": [], "subject": "", "body": ""}
+    for bad in ("not-an-address", "a@b.test cc:nope", "a@b.test\x00c@d.test"):
+        try: parse_new(bad); raise SystemExit("accepted " + repr(bad))
+        except Err: pass
+    u = urllib.parse.urlsplit(mailto(["a@b.test", "c@d.test"], ["e@f.test"], [], "x&bcc=evil@x.y?=#", "line1\nline2 é&=", None))
+    q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+    assert u.scheme == "mailto" and urllib.parse.unquote(u.path) == "a@b.test,c@d.test" and q["subject"] == ["x&bcc=evil@x.y?=#"] and "bcc" not in q
+    assert q["body"] == ["line1\nline2 é&="] and q["cc"] == ["e@f.test"] and "+" not in u.query and mailto([], [], [], "", "", None) == "mailto:"
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(mailto(["a@b.test"], [], [], "S", "", "m@x.test")).query)["in-reply-to"] == ["m@x.test"]
+
+    cases = {"Your verification code is 482913": "482913", "Il tuo codice: 123-456": "123456", "Use 7391 as OTP": "7391", "Order 2025 shipped": None,
+             "code 12345678901": None, "your code is ABC123": None, "OTP 123": None, "Security code: 99887766 expires": "99887766"}
+    assert {k: find_otp(k) for k in cases} == cases, {k: find_otp(k) for k in cases}
+
+    rows = views("", conn)
+    assert rows[0]["title"] == "Inbox" and rows[0]["subtitle"] == "5 unread" and rows[0]["hint"] == "newest 1m" and rows[0]["glyph"] == GLYPH["inbox"] and rows[0]["action"] == {"fill": "mail recent "}
+    assert [r["hint"] for r in rows[-len(CMDS):]] == [c[0] for c in CMDS] and len(rows) == 1 + 5 + len(CMDS) and rid_of(rows) == [5, 1, 9, 10, 2]
+    assert titles(rows[1:6]) == ["Bank", "Bob", "Zed", "Evil [31m", "Carol"]
+    rec = views("recent", conn)
+    assert rid_of(rec) == [5, 1, 9, 10, 2] and not any(r["hint"] in [c[0] for c in CMDS] for r in rec)
+    assert rid_of(views("recent all", conn)) == [5, 1, 9, 10, 2, 3, 4] and rid_of(views("recent all 50%", conn)) == [3] and rid_of(views("recent all %", conn)) == [3]
+    assert rid_of(views("recent all _", conn)) == [] and rid_of(views("recent invoice", conn)) == [1] and rid_of(views("recent BOB", conn)) == [1]
+    assert rid_of(views("invoice", conn)) == [1] and views("recent zzz", conn)[0]["title"].startswith("No mail matches")
+    m1 = [r for r in rec if rid(r) == 1][0]
+    assert m1["title"] == "Bob" and m1["subtitle"] == "Invoice 42" and m1["glyph"] == GLYPH["unread"] and m1["hint"] == f"5m · Ada · {GLYPH['clip']}"
+    assert [r for r in rec if rid(r) == 9][0]["hint"] == "6m · Ada Work"
+    allr = {rid(r): r for r in views("recent all", conn)}
+    assert allr[3]["glyph"] == GLYPH["read"] and allr[3]["title"] == "news@shop.test" and allr[4]["glyph"] == GLYPH["star"]
+    imp = views("important", conn)
+    assert rid_of(imp) == [4] and imp[0]["glyph"] == GLYPH["star"]
+    assert shlex.split(m1["action"]["run"])[-2:] == ["--open", "1"] and ";" not in m1["action"]["run"]
+
+    acc = views("accounts", conn)
+    assert titles(acc) == ["Ada", "Ada Work", "Empty"] and [r["subtitle"] for r in acc] == ["ada@home.test", "ada@work.test", "e@empty.test"] and [r["hint"] for r in acc] == ["4 unread", "1 unread", ""]
+    assert views("accounts 3", conn)[0]["title"] == "No folders"
+    assert acc[0]["action"] == {"fill": "mail accounts 1 "}
+    fol = views("accounts 1", conn)
+    assert titles(fol) == ["Inbox", "Sent", "Archive", "Junk", "Projects"] and [r["hint"] for r in fol] == ["4 unread", "", "", "1 unread", "1 unread"] and fol[0]["action"] == {"fill": "mail folder 11 "}
+    assert views("accounts 99", conn)[0]["title"].startswith("No such account")
+    assert rid_of(views("folder 15", conn)) == [8, 11, 12] and rid_of(views("folder 15 plan", conn)) == [8] and rid_of(views("folder 15 über", conn)) == [11] and rid_of(views("folder 15 ÜBER", conn)) == [11] and views("folder 15 zzz", conn)[0]["title"].startswith("No mail matches")
+    assert views("folder 999", conn)[0]["title"].startswith("No such folder") and views("folder abc", conn)[0]["glyph"] == GLYPH["error"]
+    assert rid_of(views("folder 11", conn)) == [5, 1, 10, 2, 3, 4]
+
+    assert rid_of(views("search lunch", conn)) == [2] and rid_of(views("search invoice", conn)) == [1] and rid_of(views("search pizza bring", conn)) == [2]
+    assert rid_of(views("search sale", conn)) == [3] and views("search nothinghere", conn)[0]["title"].startswith("No mail matches") and views("search", conn)[0]["title"].startswith("Type")
+    assert views("search sale OR zzz", conn)[0]["title"].startswith("No mail matches") and views("search sale NOT hello", conn)[0]["title"].startswith("No mail matches")
+    for hostile in ('"', "OR", "AND", "NOT", "*", "a*", "(", "NEAR(", "col:x", "-x", "x OR y", "^"):
+        assert views("search " + hostile, conn), hostile
+
+    rd = views("read 2", conn)
+    assert titles(rd)[:4] == ["From", "To", "Date", "Subject"] and "Lunch at noon?" in titles(rd) and "Bring pizza" in titles(rd)
+    assert [r["subtitle"] for r in rd[:2]] == ["Carol (carol@y.test)", "ada@home.test, Dan (dan@z.test)"]
+    hh = views("read 3", conn)
+    assert "Hello world" in titles(hh) and "alert" not in json.dumps(hh) and "p{}" not in json.dumps(hh)
+    nb = views("read 4", conn)
+    assert "snippet only" in titles(nb) and any("not downloaded" in (r["title"] + r["subtitle"]) for r in nb)
+    assert views("read 999", conn)[0]["title"].startswith("No such message") and views("read x", conn)[0]["glyph"] == GLYPH["error"]
+    shown = [r[k] for r in views("read 10", conn) + views("recent", conn) + views("accounts 1", conn) for k in ("title", "subtitle", "hint")]
+    shown = ["".join(c for c in x if c not in GLYPH.values()) for x in shown]
+    assert shown and all(x.isprintable() and not re.search(r"[<>&]", x) for x in shown), [x for x in shown if not x.isprintable() or re.search(r"[<>&]", x)]
+    subj = [r for r in rd if r["title"] == "Subject"][0]
+    assert [a["title"] for a in subj["actions"]][:3] == ["Open in Sealwax", "Read Here", "Reply"]
+
+    acts = lambda r: [a["title"] for a in r["actions"]]
+    assert acts(m1) == ["Open in Sealwax", "Read Here", "Reply", "Reply All", "Forward", "Mark as Read", "Move to Archive", "Attachments", "Copy Subject", "Copy Sender", "Copy Message-ID"], acts(m1)
+    assert acts(allr[3]) == ["Open in Sealwax", "Read Here", "Reply", "Reply All", "Forward", "Move to Archive", "Copy Subject", "Copy Sender", "Copy Message-ID"]
+    by = {a["title"]: a for a in m1["actions"]}
+    assert by["Read Here"].get("fill") == "mail read 1 " and by["Attachments"].get("fill") == "mail attach 1 " and by["Copy Subject"]["copy"] == "Invoice 42"
+    assert by["Copy Sender"]["copy"] == "bob@x.test" and by["Copy Message-ID"]["copy"] == "<m1@x.test>" and all(a["glyph"] for a in m1["actions"])
+    words = lambda t: shlex.split(by[t]["run"].split(";")[0])
+    assert by["Mark as Read"]["run"].endswith("'mail recent '") and by["Move to Archive"]["run"].endswith("'mail recent '") and ";" not in by["Reply"]["run"]
+    assert all(words(k)[-2:] == [v, "1"] for k, v in (("Open in Sealwax", "--open"), ("Reply", "--reply"), ("Reply All", "--reply-all"), ("Forward", "--forward"), ("Mark as Read", "--read"), ("Move to Archive", "--archive")))
+
+    att = views("attach 1", conn)
+    assert titles(att) == ["evil.sh", "report.pdf"] and [r["hint"] for r in att] == ["7 B", "6 B"] and views("attach 2", conn)[0]["title"].startswith("No attachments")
+    assert views("attach 999", conn)[0]["title"].startswith("No such message")
+    run = lambda *a: act(a[0], list(a[1:]))
+    run("--save", "1", "0"); run("--save", "1", "0"); run("--save", "1", "1")
+    assert sorted(p.name for p in (root / "dl").iterdir()) == ["evil (1).sh", "evil.sh", "report.pdf"] and (root / "dl" / "evil.sh").read_bytes() == b"echo hi"
+    assert not (root / "evil.sh").exists() and (root / "dl" / "evil.sh").stat().st_mode & 0o777 == 0o600
+    calls["notify"].clear(); run("--save", "1", "9"); run("--save", "2", "0")
+    assert len(calls["notify"]) == 2 and "no such attachment" in calls["notify"][0] and "no such attachment" in calls["notify"][1] and len(list((root / "dl").iterdir())) == 3
+
+    for k in calls: calls[k].clear()
+    run("--read", "1"); run("--archive", "2"); run("--open", "5")
+    assert calls["dbus"] == [("mark-message-read", 1), ("archive-message", 2), ("open-message", 5)] and calls["notify"] == ["Marked as read", "Archived"], calls
+    reset(); calls["dbus"].clear(); calls["notify"].clear()
+    answers["silent"] = True; run("--read", "1"); run("--archive", "2")
+    assert len(calls["notify"]) == 2 and all("did not" in n for n in calls["notify"]); answers["silent"] = False; reset(); calls["dbus"].clear(); calls["notify"].clear()
+    run("--read", "999"); run("--read", "abc"); run("--bogus", "1")
+    assert not calls["dbus"] and len(calls["notify"]) == 3 and "no such" in calls["notify"][0].lower()
+    answers["fail"] = {1}; calls["notify"].clear(); run("--read", "1")
+    assert not calls["dbus"] and len(calls["notify"]) == 1 and "failed" in calls["notify"][0]; answers["fail"] = set()
+
+    calls["launch"].clear(); run("--reply", "2"); run("--reply-all", "2"); run("--forward", "2")
+    parse = lambda url: (urllib.parse.urlsplit(url), urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True))
+    (ru, rq), (au, aq), (fu, fq) = map(parse, calls["launch"])
+    assert urllib.parse.unquote(ru.path) == "carol.reply@y.test" and rq["subject"] == ["Re: Lunch"] and rq["in-reply-to"] == ["m2@x.test"] and "cc" not in rq
+    assert "Carol wrote:" in rq["body"][0] and "> Bring pizza" in rq["body"][0]
+    assert urllib.parse.unquote(au.path) == "carol.reply@y.test" and set(aq["cc"][0].split(",")) == {"dan@z.test", "eve@z.test"} and aq["in-reply-to"] == ["m2@x.test"]
+    assert fu.path == "" and fq["subject"] == ["Fwd: Re: Lunch"] and "in-reply-to" not in fq and "Forwarded message" in fq["body"][0] and "Bring pizza" in fq["body"][0] and "From: Carol <carol@y.test>" in fq["body"][0]
+    calls["launch"].clear(); run("--reply", "1"); (u1, q1) = parse(calls["launch"][0])
+    assert q1["subject"] == ["Re: Invoice 42"] and urllib.parse.unquote(u1.path) == "bob@x.test" and "> Hi Ada" in q1["body"][0]
+
+    on = views("new a@x.test subject:Hi", conn)
+    assert on[0]["title"] == "Compose to a@x.test" and os.path.basename(shlex.split(on[0]["action"]["run"])[0]) == "sealwax" and parse(shlex.split(on[0]["action"]["run"])[1])[1]["subject"] == ["Hi"]
+    assert shlex.split(views("new", conn)[0]["action"]["run"])[1:3] == ["--compose", "||"] and views("new nope", conn)[0]["glyph"] == GLYPH["error"] and "run" not in views("new nope", conn)[0]["action"]
+    evil = views("new a@x.test subject:'; reboot #", conn)
+    assert os.path.basename(shlex.split(evil[0]["action"]["run"])[0]) == "sealwax" and shlex.split(evil[0]["action"]["run"])[2] == "||"
+
+    otp = views("otp", conn)
+    assert otp[0]["title"] == "Copy latest code" and "482913" not in json.dumps(otp) and "Bank" in otp[0]["subtitle"]
+    for k in calls: calls[k].clear()
+    assert otp[0]["action"]["run"].endswith("--otp 5")
+    run("--otp", "1"); assert not calls["clip"] and "changed" in calls["notify"][-1]; calls["notify"].clear()
+    run("--otp", "5")
+    assert calls["clip"] == ["482913"] and calls["wipe"] == ["482913"] and len(calls["notify"]) == 1 and "482913" not in calls["notify"][0] and "30 s" in calls["notify"][0]
+    g["CLOCK"] = lambda: NOW + 3600; calls["clip"].clear(); calls["notify"].clear()
+    assert views("otp", conn)[0]["title"].startswith("No code")
+    run("--otp", "5")
+    assert not calls["clip"] and len(calls["notify"]) == 1
+    g["CLOCK"] = lambda: NOW
+
+    ra = views("readall", conn)
+    assert ra[0]["title"] == "Mark 5 unread messages as read" and ra[0]["action"]["run"].endswith("--readall 0")
+    for k in calls: calls[k].clear()
+    answers["confirm"] = False; run("--readall", "0")
+    assert not calls["dbus"] and "5" in calls["confirm"][0] and "cancelled" in calls["notify"][-1]
+    answers["confirm"] = True; calls["notify"].clear(); run("--readall", "0")
+    assert sorted(i for _, i in calls["dbus"]) == [1, 2, 5, 9, 10] and {a for a, _ in calls["dbus"]} == {"mark-message-read"} and "Marked 5 of 5" in calls["notify"][-1]
+    reset(); answers["fail"] = {2}; calls["dbus"].clear(); calls["notify"].clear(); run("--readall", "0")
+    assert len(calls["dbus"]) == 4 and "1 failed" in calls["notify"][-1] and "Marked 4 of 5" in calls["notify"][-1]
+    reset(); answers["fail"] = {1, 2, 5, 9, 10}; calls["dbus"].clear(); calls["notify"].clear(); run("--readall", "0")
+    assert not calls["dbus"] and "5 failed" in calls["notify"][-1] and "Marked 0 of 5" in calls["notify"][-1]; answers["fail"] = set(); reset()
+
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        show("recent")
+    assert all(json.loads(l)["glyph"] for l in out.getvalue().splitlines()) and len(out.getvalue().splitlines()) == 5
+    g["STORE_DIR"] = root / "missing"
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        show("recent")
+    only = json.loads(out.getvalue())
+    assert only["glyph"] == GLYPH["error"] and only["title"].startswith("mail:") and "Sealwax" in only["title"] + only["subtitle"]
+    (root / "old").mkdir(); build(root / "old" / "store.sqlite", drop="flags")
+    g["STORE_DIR"] = root / "old"
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        show("recent")
+    assert "flags" in out.getvalue() and "store changed" in out.getvalue() and len(out.getvalue().splitlines()) == 1
+    assert CLIP_CMD == ["wl-copy", "--sensitive"]
+    fake = root / "bin"; fake.mkdir()
+    (fake / "wl-copy").write_text("#!/bin/sh\ncat > \"$0.in\"\n(sleep 7 &)\nexit 0\n"); (fake / "wl-copy").chmod(0o755)
+    old_path, t0 = os.environ["PATH"], time.time()
+    os.environ["PATH"] = f"{fake}:{old_path}"
+    try: real_clip("482913")
+    finally: os.environ["PATH"] = old_path
+    assert time.time() - t0 < 4 and (fake / "wl-copy.in").read_text() == "482913", "clip must not wait for wl-copy's background server"
+    box = {"v": "482913", "slept": 0}
+    def clr(): box["v"] = ""
+    assert wipe("482913", sleep=lambda n: box.update(slept=n), paste=lambda: box["v"], clear=clr) is True and box == {"v": "", "slept": WIPE_AFTER}
+    box["v"] = "something else"
+    assert wipe("482913", sleep=lambda n: None, paste=lambda: box["v"], clear=clr) is False and box["v"] == "something else"
+    def boom(): raise OSError("no wl-paste")
+    assert wipe("482913", sleep=lambda n: None, paste=boom, clear=clr) is False
+    assert described_ok("((true, signature 'x', @av []),)", "a") is None
+    for bad in ("((false, signature 'x', @av []),)", "((true, signature 's', @av []),)", ""):
+        try: described_ok(bad, "a"); raise SystemExit("accepted " + bad)
+        except Err: pass
+    assert friendly("Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: x") == "Sealwax is not running" and friendly("a<b>&c") == "a b  c"
+    g["STORE_DIR"] = store; conn = connect()
+    calls["launch"].clear(); calls["notify"].clear(); run("--reply", "6")
+    assert urllib.parse.unquote(parse(calls["launch"][0])[0].path) == "zed@w.test"
+    calls["launch"].clear(); run("--forward", "4")
+    assert not calls["launch"] and "cannot forward" in calls["notify"][-1]
+    run("--reply", "4"); assert "preview only" in parse(calls["launch"][0])[1]["body"][0]
+    calls["launch"].clear(); run("--forward", "1")
+    assert "attachments are not included" in parse(calls["launch"][0])[1]["body"][0]
+    assert find_otp("Password reset 2024: code 482913") == "482913" and find_otp("Your 2025 statement: verify your account") is None and find_otp("code 1234 5678") == "1234"
+    assert find_otp(strip_html("<table><tr><td>Verification code</td><td>482913</td></tr></table>")) == "482913"
+    assert strip_html("a<br/>b").split("\n") == ["a", "b"] and strip_html("<head><title>x</title><body><p>Hello").strip() == "Hello" and strip_html("<p>a<script>alert(1)").strip() == "a"
+    write("update messages set date = ? where id = 5", (NOW + 99999,))
+    assert views("otp", conn)[0]["title"].startswith("No code")
+    write("update messages set date = ? where id = 5", (NOW - 100,))
+    assert views("new o'brien@x.test", conn)[0]["title"] == "Compose to o'brien@x.test"
+    amp = views("new r&d@x.test cc:a&b@x.test", conn)[0]
+    assert "&" not in amp["title"] + amp["subtitle"] and "&" not in views("attach 1", conn)[0]["subtitle"]
+    assert len(safe_name("日本語" * 50 + ".txt").encode()) <= 255 and safe_name("日本語" * 50 + ".txt").endswith(".txt") and safe_name("../../x/..") == "attachment"
+    assert msg_id({"message_id": "x@y.test"}) == "x@y.test" and msg_id({"message_id": "a b"}) is None and msg_id({"message_id": "a<b>"}) is None and msg_id({"message_id": None}) is None
+    assert age(-5, NOW) == "?" and age(10**18, NOW) == "?" and when(10**18, "%Y") == "?"
+    assert os.stat(__file__).st_mode & 0o111, "the plugin file must be executable"
+    calls["confirm"].clear()
+    with contextlib.redirect_stdout(io.StringIO()) as out: main(["--readall"])
+    assert not calls["confirm"] and out.getvalue().strip()
+    answers["confirm"] = False
+    try: main(["--readall", "0"])
+    except SystemExit as e: assert e.code == 0
+    else: raise AssertionError("main did not exit")
+    with contextlib.redirect_stdout(io.StringIO()) as out: main(["--wipe"])
+    assert out.getvalue().strip() and not calls["clip"][1:]
+    try: main(["--read", "abc"])
+    except SystemExit as e: assert e.code == 1
+    answers["confirm"] = True
+    header = Path(__file__).read_text().splitlines()[:8]
+    assert sum(l.startswith("# @zunder.help ") for l in header) == 3 and "# @zunder.prefix mail" in header
+    shutil.rmtree(root)
+    print("selftest ok")
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["--selftest"]:
+        if not sys.stdout.isatty(): sys.exit("mail: --selftest needs a terminal")
+        selftest()
+    else: main(a)
